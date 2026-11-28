@@ -23,6 +23,7 @@ class FactorDetalle(BaseModel):
 class SolucionRecomendada(BaseModel):
     nombre: str
     n_casos: int
+    n_mejoraron: int  # casos en los que el promedio mejoró (n_mejoraron de n_casos)
     pct_mejoro: int
     variacion_media: float
     alcance: str
@@ -57,6 +58,9 @@ class RiesgoSolucionService:
     }
 
     REGEX_FACTOR = re.compile(r"\s*(.*?)\s*\((-?[\d.]+) puntos\)")
+
+    # Mínimo de casos de 3.º para usar solo ese grado; si hay menos, se usa todo el colegio.
+    MIN_CASOS_GRADO = 15
 
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
@@ -160,32 +164,43 @@ class RiesgoSolucionService:
         ]
 
     def _calcular_soluciones(
-        self, motivo: str, acciones_previas: set[str]
+        self, motivo: str, acciones_previas: set[str], hoy_iso: str
     ) -> list[SolucionRecomendada]:
         if motivo == "Pensiones":
             return []
 
+        min_g = self.MIN_CASOS_GRADO
+
+        # Solo cuentan tutorías con resultado ya medido:
+        #  - sa.mejoro_sim IS NOT NULL: se ignoran las que aún no tienen resultado.
+        #  - t.fecha < hoy: la tutoría registrada hoy todavía no se puede evaluar,
+        #    así que no entra al porcentaje.
         rows = self.conn.execute(
-            """
+            f"""
             SELECT
                 t.accion AS nombre,
                 CASE
-                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= 15
+                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= {min_g}
                     THEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END)
                     ELSE COUNT(*)
                 END AS n_casos,
                 CASE
-                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= 15
+                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= {min_g}
+                    THEN SUM(CASE WHEN s.grado = 3 THEN sa.mejoro_sim ELSE 0 END)
+                    ELSE SUM(sa.mejoro_sim)
+                END AS n_mejoraron,
+                CASE
+                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= {min_g}
                     THEN CAST(ROUND(AVG(CASE WHEN s.grado = 3 THEN sa.mejoro_sim END) * 100) AS INTEGER)
                     ELSE CAST(ROUND(AVG(sa.mejoro_sim) * 100) AS INTEGER)
                 END AS pct_mejoro,
                 CASE
-                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= 15
+                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= {min_g}
                     THEN ROUND(AVG(CASE WHEN s.grado = 3 THEN sa.variacion_prom_sim END), 2)
                     ELSE ROUND(AVG(sa.variacion_prom_sim), 2)
                 END AS variacion_media,
                 CASE
-                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= 15
+                    WHEN SUM(CASE WHEN s.grado = 3 THEN 1 ELSE 0 END) >= {min_g}
                     THEN '3.º'
                     ELSE 'colegio'
                 END AS alcance
@@ -197,10 +212,12 @@ class RiesgoSolucionService:
               AND m.anio IN (2024, 2025, 2026)
               AND t.accion IS NOT NULL
               AND TRIM(t.accion) != ''
+              AND sa.mejoro_sim IS NOT NULL
+              AND t.fecha < ?
             GROUP BY t.accion
             ORDER BY pct_mejoro DESC, variacion_media DESC
             """,
-            (motivo,),
+            (motivo, hoy_iso),
         ).fetchall()
 
         if not rows:
@@ -215,9 +232,10 @@ class RiesgoSolucionService:
         return [
             SolucionRecomendada(
                 nombre=row["nombre"],
-                n_casos=int(row["n_casos"]),
-                pct_mejoro=int(row["pct_mejoro"]),
-                variacion_media=float(row["variacion_media"]),
+                n_casos=int(row["n_casos"] or 0),
+                n_mejoraron=int(row["n_mejoraron"] or 0),
+                pct_mejoro=int(row["pct_mejoro"] or 0),
+                variacion_media=float(row["variacion_media"] or 0.0),
                 alcance=row["alcance"],
                 recomendada=(idx == idx_recomendada),
             )
@@ -257,7 +275,7 @@ class RiesgoSolucionService:
             id_matricula, motivo_principal, hoy_iso
         )
         acciones_previas = {item.accion for item in ya_aplicadas}
-        soluciones = self._calcular_soluciones(motivo_principal, acciones_previas)
+        soluciones = self._calcular_soluciones(motivo_principal, acciones_previas, hoy_iso)
 
         return RiesgoSolucionResponse(
             id_matricula=id_matricula,
